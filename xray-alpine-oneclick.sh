@@ -1,6 +1,6 @@
 #!/bin/sh
 # =====================================================================
-#  xray-alpine-oneclick.sh   v2.1
+#  xray-alpine-oneclick.sh   v2.2
 #  Alpine Linux (OpenRC + BusyBox ash) Xray 一键部署脚本（多节点版）
 #
 #  三种入站类型，每种都能建任意多个，可同时运行、可单独管理：
@@ -43,6 +43,10 @@
 #      Xray 服务端 >= 26.7.11 会直接检查 ClientHello 里有没有 X25519MLKEM768，
 #      没有就判为无效连接，mihomo 侧全部报 "REALITY authentication failed"。
 #    - v2.0 多节点：任意数量入站 + 节点清单 + 增删改查 + 默认 UUID。
+#    - v2.2 修复容器里"跑完测速节点就挂"：内核 socket 缓冲计入 cgroup 内存，
+#      128M 的容器配 32M 的 tcp_rmem/tcp_wmem 上限，十几个并发连接就会被 OOM kill。
+#      小内存容器改用 1M 上限，并按 memory.max 注入 GOMEMLIMIT 约束 Go 堆，
+#      init 改用 supervise-daemon 托管（被 kill 后自动拉起）。
 #    - v2.1 TCP 调优补 fq qdisc：容器里 /proc/sys/net/core/default_qdisc 可能不存在，
 #      sysctl 写 fq 会被静默丢弃（网卡停在 noqueue，BBR 没有 pacing），此时用 tc 直接挂，
 #      并写进 /etc/local.d 开机脚本（qdisc 不跨重启保留）。
@@ -436,6 +440,32 @@ install_xray() {
 }
 
 write_init() {
+    # 内存上限：容器普遍只给 128M，而 Go 运行时默认不感知 cgroup 上限。
+    # 测速/压测时连接一多，堆会冲过 memory.max 被内核 OOM kill
+    # （现象：跑完测速节点突然不可用，重启才好，日志里却没有任何报错）。
+    # 这里按 cgroup 的 memory.max 给 GOMEMLIMIT（取 50%，给非堆内存留余量）。
+    _wi_limit=""
+    if [ -r /sys/fs/cgroup/memory.max ]; then
+        _wi_limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
+    elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+        _wi_limit=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)
+    fi
+    _wi_gomem=""
+    case "$_wi_limit" in
+        ''|max) : ;;
+        *[!0-9]*) : ;;
+        *)
+            _wi_mb=$(( _wi_limit / 1048576 / 3 ))
+            [ "$_wi_mb" -ge 32 ] || _wi_mb=32
+            [ "$_wi_mb" -le 1024 ] || _wi_mb=1024
+            _wi_gomem="${_wi_mb}MiB"
+            ;;
+    esac
+
+    # 崩溃自愈：有 supervise-daemon 就交给它托管，被 OOM kill / panic 后自动拉起
+    _wi_sup=0
+    command -v supervise-daemon >/dev/null 2>&1 && _wi_sup=1
+
     cat > "$INIT" <<'INITEOF'
 #!/sbin/openrc-run
 
@@ -443,12 +473,13 @@ name="xray"
 description="Xray Proxy Service"
 
 export XRAY_LOCATION_ASSET="/usr/local/share/xray"
+__GOMEMLIMIT_LINE__
 
 command="/usr/local/bin/xray"
 command_args="run -c /usr/local/etc/xray/config.json"
-command_background="true"
 pidfile="/run/xray.pid"
 command_user="root:root"
+__SUPERVISOR_LINE__
 
 start_pre() {
     # 上次异常退出可能残留 pid 文件，OpenRC 会误判为已启动而拒绝再启动
@@ -467,6 +498,26 @@ depend() {
     use dns logger
 }
 INITEOF
+
+    if [ -n "$_wi_gomem" ]; then
+        _wi_gl="export GOMEMLIMIT=\"$_wi_gomem\""
+    else
+        _wi_gl="# GOMEMLIMIT: 未探测到 cgroup 内存上限，用 Go 默认"
+    fi
+    if [ "$_wi_sup" = "1" ]; then
+        _wi_sl='supervisor="supervise-daemon"
+respawn_delay_seconds=5
+respawn_max=0'
+    else
+        _wi_sl='command_background="true"'
+    fi
+    # 用 awk 替换占位符（sed 做多行替换不直观）
+    V_GL="$_wi_gl" V_SL="$_wi_sl" awk '
+        /^__GOMEMLIMIT_LINE__$/ { print ENVIRON["V_GL"]; next }
+        /^__SUPERVISOR_LINE__$/ { print ENVIRON["V_SL"]; next }
+        { print }
+    ' "$INIT" > "${INIT}.new" && mv -f "${INIT}.new" "$INIT"
+
     chmod 755 "$INIT"
     rc-update add xray default >/dev/null 2>&1 || true
 }
@@ -1417,6 +1468,18 @@ enable_tuning() {
         warn "当前内核不支持 BBR，仅下发其余 TCP 调优"
     fi
 
+    # 单 socket 收发缓冲上限：容器内存小的时候绝不能用 32M。
+    # 内核 socket 缓冲是计入 cgroup 内存的，十几个并发连接各自堆到上限就能把
+    # 128M 的容器撑爆 → 内核 OOM kill 掉 xray（现象：跑完测速节点突然不可用，
+    # error.log 里一句报错都没有，只有 cgroup 的 memory.events 记着 oom_kill）。
+    _tune_buf=33554432
+    _tune_mem=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
+    case "$_tune_mem" in
+        ''|max) : ;;
+        *[!0-9]*) : ;;
+        *) [ "$_tune_mem" -le 268435456 ] && _tune_buf=1048576 ;;
+    esac
+
     mkdir -p /etc/sysctl.d
     {
         printf '# Xray 网络调优（xray-alpine-oneclick.sh 生成）\n'
@@ -1426,7 +1489,7 @@ enable_tuning() {
             [ -e /proc/sys/net/core/default_qdisc ] && printf 'net.core.default_qdisc = fq\n'
             printf 'net.ipv4.tcp_congestion_control = bbr\n'
         fi
-        cat <<'TUNEEOF'
+        cat <<TUNEEOF
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_notsent_lowat = 131072
 net.ipv4.tcp_mtu_probing = 1
@@ -1434,10 +1497,10 @@ net.ipv4.tcp_max_syn_backlog = 4096
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_max_tw_buckets = 65536
 net.core.somaxconn = 8192
-net.core.rmem_max = 33554432
-net.core.wmem_max = 33554432
-net.ipv4.tcp_rmem = 4096 87380 33554432
-net.ipv4.tcp_wmem = 4096 65536 33554432
+net.core.rmem_max = ${_tune_buf}
+net.core.wmem_max = ${_tune_buf}
+net.ipv4.tcp_rmem = 4096 87380 ${_tune_buf}
+net.ipv4.tcp_wmem = 4096 65536 ${_tune_buf}
 TUNEEOF
     } > "$TUNE_CONF"
 
@@ -1540,7 +1603,7 @@ menu() {
     while : ; do
         printf '\n'
         line
-        printf '   Xray 一键脚本 v2.1   Alpine / OpenRC          节点：%s 个（启用 %s）\n' \
+        printf '   Xray 一键脚本 v2.2   Alpine / OpenRC          节点：%s 个（启用 %s）\n' \
             "$(node_count)" "$(node_enabled_count)"
         line
         printf '   1) 安装 / 更新 Xray 内核      2) 新建节点\n'
