@@ -1,39 +1,50 @@
-## Alpine 一键三件套（Xray + allwebproxy + frps）
+## Alpine 一键装（Xray + allwebproxy + frps）
 
 ```sh
 wget -O oneclick-all.sh https://raw.githubusercontent.com/Weoworks/privacy/refs/heads/main/oneclick-all.sh && sh oneclick-all.sh
 ```
 
-一条命令装三样，前两样全自动，frp 只问你一个端口：
+直接运行会列菜单，挑要装什么：
 
-| 组件 | 装法 | 交互 |
-| --- | --- | --- |
-| Xray | 调用本仓库的 `xray-alpine-oneclick.sh auto`，装内核 + 三个默认 REALITY 节点（Trojan / XHTTP / Vision） | 无 |
-| allwebproxy | 从 [Releases](https://github.com/Weoworks/AllWeb-proxy/releases) 拉最新二进制，装成 OpenRC 服务，默认 18080 | 无 |
-| frps | 从 [Releases](https://github.com/fatedier/frp/releases) 拉最新 frp，装成 OpenRC 服务 | 询问监听端口（默认 7000） |
-
-重复运行是安全的：组件原地升级，Xray 节点清单、AWP state 目录、frps token 都保留。
-
-想完全无交互：
-
-```sh
-FRP_PORT=7000 sh oneclick-all.sh
+```
+  1) 全装：Xray + allwebproxy + frps
+  2) 整合装：Xray + allwebproxy（不装 frp）
+  3) 只装 Xray（默认 1 个 Trojan 节点）
+  4) 只装 allwebproxy
+  5) 只装 frps（会问监听端口）
+  6) 管理 Xray（节点 / 链接 / mihomo / 状态）
+  0) 退出
 ```
 
-常用参数：
-
-| 参数 | 说明 |
+| 组件 | 装法 |
 | --- | --- |
-| `--frp-port N` | frps bind_port（同环境变量 `FRP_PORT`） |
-| `--awp-port N` | allwebproxy 监听端口（同环境变量 `AWP_PORT`，默认 18080） |
-| `--no-xray` / `--no-awp` / `--no-frp` | 跳过对应组件 |
-| `--help` | 用法 |
+| Xray | 复用本仓库 `xray-alpine-oneclick.sh` 的函数库，只建 1 个 Trojan 节点（`XRAY_TYPE` 可换 xhttp / vision），装完直接打印节点清单、分享链接和 mihomo 片段 |
+| allwebproxy | 从 [Releases](https://github.com/Weoworks/AllWeb-proxy/releases) 拉最新二进制，装成 OpenRC 服务，默认 18080 |
+| frps | 从 [Releases](https://github.com/fatedier/frp/releases) 拉最新 frp，装成 OpenRC 服务，端口问你（默认 7000） |
 
-环境变量：`AWP_PUBLIC_BASE`（对外地址，默认探测公网 IP）、`AWP_TLS=auto`（自签证书开 HTTPS）、`AWP_REPO` / `FRP_REPO` / `XRAY_SCRIPT_URL`（换下载源）。
+### 非交互
 
-装完会打印：Xray 管理入口、allwebproxy 地址与 API key、frps 端口与 token（附 frpc.toml 示例）。
+```sh
+sh oneclick-all.sh --all                  # 三件套
+sh oneclick-all.sh --xray-awp             # Xray + allwebproxy
+sh oneclick-all.sh --xray                 # 只装 Xray
+sh oneclick-all.sh --awp                  # 只装 allwebproxy
+sh oneclick-all.sh --frp                  # 只装 frps
+sh oneclick-all.sh --manage               # 进 Xray 管理菜单
+FRP_PORT=7000 sh oneclick-all.sh --all    # frp 端口不再询问
+```
 
-只支持 Alpine / OpenRC（xray 脚本本身依赖 apk 与 rc-service），用 root 运行。
+### Xray 管理
+
+`--manage`（或菜单 6）进去以后有：节点清单 / 全部分享链接 / mihomo 片段 / 新建节点 / 改端口改 SNI 删除启停 / 状态与重启 / 更新内核 / 设置节点地址与名前缀 / 原版完整菜单。
+
+节点清单、链接、mihomo 都调用 `xray-alpine-oneclick.sh` 自己的函数生成，格式和原脚本完全一致；原版菜单随时可以 `sh /usr/local/share/oneclick/xray-alpine-oneclick.sh` 打开。
+
+参数：`--xray-type trojan|xhttp|vision`、`--frp-port N`、`--awp-port N`、`--help`。
+
+环境变量：`FRP_PORT`、`AWP_PORT`、`AWP_PUBLIC_BASE`、`AWP_TLS=auto`、`XRAY_TYPE`、`AWP_REPO` / `FRP_REPO` / `XRAY_SCRIPT_URL`。
+
+重复运行是安全的：组件原地升级，Xray 节点清单、AWP state 目录、frps token 都保留。只支持 Alpine / OpenRC，用 root 运行。
 
 ---
 

@@ -1,20 +1,25 @@
 #!/bin/sh
 # =====================================================================
-#  oneclick-all.sh   v1.0
-#  Alpine Linux 一键装三件套（OpenRC + BusyBox ash）
+#  oneclick-all.sh   v1.1
+#  Alpine Linux 一键装（OpenRC + BusyBox ash）
 #
-#    1) Xray          调用 xray-alpine-oneclick.sh auto，
-#                     装内核 + 三个默认 REALITY 节点（Trojan / XHTTP / Vision）
-#    2) allwebproxy   从 GitHub Releases 拉最新二进制，装成 OpenRC 服务
-#    3) frps          从 GitHub Releases 拉最新 frp，装成 OpenRC 服务，
-#                     端口会交互询问（默认 7000）
+#  直接运行会列菜单，挑要装什么：
+#    1) 全装：Xray + allwebproxy + frps
+#    2) 整合装：Xray + allwebproxy（不装 frp）
+#    3) 只装 Xray（默认只加一个 Trojan 节点）
+#    4) 只装 allwebproxy
+#    5) 只装 frps（会问监听端口）
+#    6) 管理 Xray（节点 / 链接 / mihomo / 状态）
+#    0) 退出
 #
-#  用法：
-#    sh oneclick-all.sh                     # 前两项全自动，frp 问端口
-#    FRP_PORT=7000 sh oneclick-all.sh       # 完全无交互
-#    sh oneclick-all.sh --frp-port 7100
-#    sh oneclick-all.sh --no-frp            # 只装前两项
-#    sh oneclick-all.sh --no-xray --no-awp  # 只装 frps
+#  非交互（脚本化 / 一次跑完）：
+#    sh oneclick-all.sh --all            # 三件套
+#    sh oneclick-all.sh --xray-awp       # Xray + allwebproxy
+#    sh oneclick-all.sh --xray           # 只装 Xray
+#    sh oneclick-all.sh --awp            # 只装 allwebproxy
+#    sh oneclick-all.sh --frp            # 只装 frps
+#    sh oneclick-all.sh --manage         # 进 Xray 管理菜单
+#    FRP_PORT=7000 sh oneclick-all.sh --all
 #    sh oneclick-all.sh --help
 #
 #  环境变量：
@@ -22,7 +27,13 @@
 #    AWP_PORT          allwebproxy 监听端口，默认 18080
 #    AWP_PUBLIC_BASE   对外基础 URL，默认用探测到的公网 IP 拼
 #    AWP_TLS=auto      用自签证书开 HTTPS
+#    XRAY_TYPE         首个节点类型 trojan（默认）/ xhttp / vision
 #    AWP_REPO / FRP_REPO / XRAY_SCRIPT_URL   换下载源（镜像、自建 fork）
+#
+#  Xray 部分复用同目录的 xray-alpine-oneclick.sh：不再跑它的 auto
+#  （auto 会一次塞三个节点），而是 source 它的函数库，只建 XRAY_TYPE
+#  指定的节点；节点清单、分享链接、mihomo 片段都用它自己的实现，
+#  格式和原脚本完全一致，管理菜单也能直接用。
 #
 #  重复运行是安全的：组件原地升级，Xray 节点清单、AWP state 目录、
 #  frps token 全部保留，不会重置。
@@ -49,9 +60,10 @@ FRP_CONF="$FRP_ETC/frps.toml"
 FRP_TOKEN_FILE="$FRP_ETC/frps.token"
 LOCAL_SCRIPT_DIR="/usr/local/share/oneclick"
 
-DO_XRAY=1
-DO_AWP=1
-DO_FRP=1
+ACTION=""
+DO_XRAY=0
+DO_AWP=0
+DO_FRP=0
 
 # ---------- 输出 ----------
 if [ -t 1 ]; then
@@ -80,23 +92,80 @@ usage() {
     cat <<'USAGE'
 用法: sh oneclick-all.sh [选项]
 
-  --frp-port N     frps 的 bind_port（同 FRP_PORT 环境变量，默认交互询问）
+不带参数运行 = 交互菜单（1/2/3... 选装什么）。
+
+  --all            全装：Xray + allwebproxy + frps
+  --xray-awp       整合装：Xray + allwebproxy
+  --xray           只装 Xray（默认 1 个 Trojan 节点）
+  --awp            只装 allwebproxy
+  --frp            只装 frps
+  --manage         进 Xray 管理菜单（节点 / 链接 / mihomo / 状态）
+  --menu           强制进主菜单
+  --xray-type T    首个节点类型：trojan（默认）/ xhttp / vision
+  --frp-port N     frps bind_port（同 FRP_PORT 环境变量）
   --awp-port N     allwebproxy 监听端口（同 AWP_PORT，默认 18080）
-  --no-xray        跳过 Xray
-  --no-awp         跳过 allwebproxy
-  --no-frp         跳过 frps
   -h, --help       显示本帮助
 
 示例:
-  sh oneclick-all.sh                  # 全自动，只问 frp 端口
-  FRP_PORT=7000 sh oneclick-all.sh    # 完全无交互
-  AWP_PORT=28080 AWP_TLS=auto sh oneclick-all.sh
+  sh oneclick-all.sh                       # 菜单
+  sh oneclick-all.sh --xray-awp            # 装 Xray + allwebproxy
+  FRP_PORT=7000 sh oneclick-all.sh --all   # 三件套，全程不提问
+  sh oneclick-all.sh --manage              # 看节点 / 出 mihomo 片段
 USAGE
+}
+
+# ---------- 交互 ----------
+ask() { # $1=提示 $2=默认值 -> stdout
+    _adef=$2
+    _aans=""
+    if [ -t 0 ]; then
+        printf '%s [%s]: ' "$1" "$_adef" >&2
+        read -r _aans || _aans=""
+    elif [ -c /dev/tty ]; then
+        printf '%s [%s]: ' "$1" "$_adef" >&2
+        if ! { read -r _aans < /dev/tty; } 2>/dev/null; then
+            _aans=""
+        fi
+    else
+        warn "没有可交互终端，$1 用默认值 $_adef"
+        printf '%s' "$_adef"
+        return 0
+    fi
+    if [ -z "$_aans" ]; then
+        _aans=$_adef
+    fi
+    printf '%s' "$_aans"
+}
+
+pause_enter() {
+    printf '\n按回车回菜单...'
+    if [ -t 0 ]; then
+        read -r _pe || _pe=""
+    elif [ -c /dev/tty ]; then
+        { read -r _pe < /dev/tty; } 2>/dev/null || _pe=""
+    fi
+    printf '\n'
 }
 
 # ---------- 参数 ----------
 while [ $# -gt 0 ]; do
     case "$1" in
+        --all)        ACTION=all; shift ;;
+        --xray-awp)   ACTION=xray-awp; shift ;;
+        --xray)       ACTION=xray; shift ;;
+        --awp)        ACTION=awp; shift ;;
+        --frp)        ACTION=frp; shift ;;
+        --manage)     ACTION=manage; shift ;;
+        --menu)       ACTION=menu; shift ;;
+        --xray-type)
+            [ $# -ge 2 ] || die "--xray-type 缺少参数"
+            XRAY_TYPE=$2
+            shift 2
+            ;;
+        --xray-type=*)
+            XRAY_TYPE=$(printf '%s' "$1" | sed 's/^[^=]*=//')
+            shift
+            ;;
         --frp-port)
             [ $# -ge 2 ] || die "--frp-port 缺少参数"
             FRP_PORT=$2
@@ -115,13 +184,18 @@ while [ $# -gt 0 ]; do
             AWP_PORT=$(printf '%s' "$1" | sed 's/^[^=]*=//')
             shift
             ;;
-        --no-xray) DO_XRAY=0; shift ;;
-        --no-awp)  DO_AWP=0;  shift ;;
-        --no-frp)  DO_FRP=0;  shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "未知参数: $1（--help 看用法）" ;;
     esac
 done
+
+if [ -z "$XRAY_TYPE" ]; then
+    XRAY_TYPE=trojan
+fi
+case "$XRAY_TYPE" in
+    trojan|xhttp|vision) : ;;
+    *) die "XRAY_TYPE 只支持 trojan / xhttp / vision" ;;
+esac
 
 # ---------- 下载 ----------
 fetch() { # $1=url $2=dest
@@ -278,8 +352,8 @@ http_ok() { # $1=url $2=insecure 时忽略证书
     return 1
 }
 
-install_deps() {
-    section "0/3 基础环境"
+prepare_env() {
+    section "基础环境"
     [ "$(id -u)" = "0" ] || die "请用 root 运行（su - 或 sudo -i）"
     if [ ! -f /etc/alpine-release ]; then
         warn "没检测到 /etc/alpine-release：本脚本按 Alpine/OpenRC 编写"
@@ -293,29 +367,153 @@ install_deps() {
     ok "环境就绪"
 }
 
-# ---------- 1) Xray ----------
-install_xray() {
-    section "1/3 Xray"
-    _xurl=$XRAY_SCRIPT_URL
-    if [ -z "$_xurl" ]; then
-        _xurl=$XRAY_SCRIPT_URL_DEFAULT
-    fi
+# =====================================================================
+#  Xray：复用 xray-alpine-oneclick.sh 的函数库
+# =====================================================================
+xray_prepare() {
     mkdir -p "$LOCAL_SCRIPT_DIR"
-    _xdst="$LOCAL_SCRIPT_DIR/xray-alpine-oneclick.sh"
-    info "下载 $_xurl"
-    fetch "$_xurl" "$_xdst" || die "下载 Xray 一键脚本失败（网络或代理问题）"
-    chmod 0755 "$_xdst"
-    info "执行 auto 模式：装内核 + 三个默认节点，全程不询问"
-    if ! sh "$_xdst" auto < /dev/null; then
-        die "Xray 安装失败，可单独重跑: sh $_xdst auto"
+    XRAY_SCRIPT="$LOCAL_SCRIPT_DIR/xray-alpine-oneclick.sh"
+    XRAY_LIB="$LOCAL_SCRIPT_DIR/xray-lib.sh"
+    _xu=$XRAY_SCRIPT_URL
+    if [ -z "$_xu" ]; then
+        _xu=$XRAY_SCRIPT_URL_DEFAULT
     fi
-    XRAY_LOCAL_SCRIPT=$_xdst
-    ok "Xray 完成，节点清单 /usr/local/etc/xray/nodes.conf"
+    info "下载 Xray 脚本 $_xu"
+    if fetch "$_xu" "$XRAY_SCRIPT.new"; then
+        mv -f "$XRAY_SCRIPT.new" "$XRAY_SCRIPT"
+        chmod 0755 "$XRAY_SCRIPT"
+    else
+        rm -f "$XRAY_SCRIPT.new"
+        if [ -f "$XRAY_SCRIPT" ]; then
+            warn "下载失败，改用本地缓存 $XRAY_SCRIPT"
+        else
+            warn "下载 Xray 脚本失败，且没有本地缓存"
+            return 1
+        fi
+    fi
+    # 去掉末尾的 main 调用，做成可 source 的函数库
+    if ! sed '/^main[[:space:]]/d' "$XRAY_SCRIPT" > "$XRAY_LIB"; then
+        return 1
+    fi
+    if [ ! -s "$XRAY_LIB" ]; then
+        return 1
+    fi
+    if ! grep -q '^install_xray()' "$XRAY_LIB"; then
+        warn "xray 脚本结构变了，找不到 install_xray"
+        return 1
+    fi
+    return 0
 }
 
-# ---------- 2) allwebproxy ----------
+xray_boot() { # 只在 source 之后调用
+    command -v install_xray >/dev/null 2>&1 || {
+        warn "xray 脚本里找不到 install_xray（上游改版了？）"
+        return 1
+    }
+    load_state
+    ensure_nodes
+    migrate_legacy
+    return 0
+}
+
+xray_has_type() { # $1=类型
+    if [ ! -f "$NODES" ]; then
+        return 1
+    fi
+    awk -F'|' -v t="$1" '$2==t {f=1} END {exit(f?0:1)}' "$NODES" 2>/dev/null
+}
+
+xray_install() {
+    section "Xray（默认 1 个 $XRAY_TYPE 节点）"
+    xray_prepare || die "Xray 脚本准备失败"
+    (
+        . "$XRAY_LIB"
+        xray_boot || exit 1
+        if [ ! -x "$XRAY_BIN" ]; then
+            install_xray || exit 1
+        else
+            ok "内核已存在：$("$XRAY_BIN" version 2>/dev/null | awk 'NR==1{print $2}')"
+        fi
+        _xadded=0
+        if xray_has_type "$XRAY_TYPE"; then
+            ok "已有 $XRAY_TYPE 节点，跳过创建"
+        else
+            _auto_add "$XRAY_TYPE" || exit 1
+            _xadded=1
+        fi
+        if [ "$_xadded" = 1 ] || [ ! -f "$CONF" ]; then
+            apply_config || exit 1
+        else
+            ok "服务端配置已存在，未改动"
+        fi
+        list_nodes
+        show_links
+        show_mihomo_yaml
+    )
+}
+
+xray_manage() {
+    xray_prepare || die "Xray 脚本准备失败"
+    while : ; do
+        printf '\n'
+        printf '%s---- Xray 管理 ----%s\n' "$C_C" "$C_0"
+        printf '  1) 节点清单\n'
+        printf '  2) 节点清单 + 全部分享链接\n'
+        printf '  3) mihomo / Clash 配置片段\n'
+        printf '  4) 新建节点（选类型 / 端口 / SNI）\n'
+        printf '  5) 管理节点（改端口 / SNI / 凭据 / 备注，删除，启停）\n'
+        printf '  6) 状态 + 重启服务\n'
+        printf '  7) 安装 / 更新 Xray 内核\n'
+        printf '  8) 设置节点地址 / 名前缀\n'
+        printf '  9) 原版完整菜单（TCP 调优、卸载等）\n'
+        printf '  0) 返回\n'
+        _xc=$(ask "选择" "0")
+        set +e
+        case "$_xc" in
+            1)
+                ( . "$XRAY_LIB"; xray_boot && list_nodes )
+                ;;
+            2)
+                ( . "$XRAY_LIB"; xray_boot && { list_nodes; show_links; } )
+                ;;
+            3)
+                ( . "$XRAY_LIB"; xray_boot && show_mihomo_yaml )
+                ;;
+            4)
+                ( . "$XRAY_LIB"; xray_boot && add_node_menu )
+                ;;
+            5)
+                ( . "$XRAY_LIB"; xray_boot && manage_node )
+                ;;
+            6)
+                ( . "$XRAY_LIB"; xray_boot && { status_view; restart_xray; status_view; } )
+                ;;
+            7)
+                ( . "$XRAY_LIB"; xray_boot && install_xray )
+                ;;
+            8)
+                ( . "$XRAY_LIB"; xray_boot && set_host )
+                ;;
+            9)
+                sh "$XRAY_SCRIPT"
+                ;;
+            0|"")
+                set -e
+                return 0
+                ;;
+            *)
+                warn "无效选择：$_xc"
+                ;;
+        esac
+        set -e
+    done
+}
+
+# =====================================================================
+#  allwebproxy
+# =====================================================================
 install_awp() {
-    section "2/3 allwebproxy"
+    section "allwebproxy"
     _arepo=$AWP_REPO
     if [ -z "$_arepo" ]; then
         _arepo=$AWP_REPO_DEFAULT
@@ -455,7 +653,9 @@ EOF
     AWP_KEY=$(cat "$AWP_STATE/api.key" 2>/dev/null || printf '')
 }
 
-# ---------- 3) frps ----------
+# =====================================================================
+#  frps
+# =====================================================================
 ask_frp_port() {
     _pdef=$FRP_PORT_DEFAULT
     if [ -n "$FRP_PORT" ]; then
@@ -465,24 +665,7 @@ ask_frp_port() {
     _ptries=0
     while [ "$_ptries" -lt 3 ]; do
         _ptries=$((_ptries + 1))
-        printf '请输入 frps 监听端口 [%s]: ' "$_pdef" >&2
-        _pans=""
-        if [ -t 0 ]; then
-            read -r _pans || _pans=""
-        elif [ -c /dev/tty ]; then
-            if ! { read -r _pans < /dev/tty; } 2>/dev/null; then
-                warn "读不到终端输入，改用默认端口 $_pdef（可用 FRP_PORT 指定）"
-                printf '%s' "$_pdef"
-                return 0
-            fi
-        else
-            warn "没有可交互的终端，直接用默认端口 $_pdef（可用 FRP_PORT 指定）"
-            printf '%s' "$_pdef"
-            return 0
-        fi
-        if [ -z "$_pans" ]; then
-            _pans=$_pdef
-        fi
+        _pans=$(ask "请输入 frps 监听端口" "$_pdef")
         case "$_pans" in
             *[!0-9]*)
                 warn "端口必须是数字"
@@ -501,7 +684,7 @@ ask_frp_port() {
 }
 
 install_frp() {
-    section "3/3 frps"
+    section "frps"
     _fport=$(ask_frp_port)
     info "frps 端口: $_fport"
 
@@ -619,7 +802,9 @@ EOF
     FRP_TOKEN_USED=$_ftoken
 }
 
-# ---------- 汇总 ----------
+# =====================================================================
+#  汇总
+# =====================================================================
 summary() {
     printf '\n'
     printf '%s================= 安装结果 =================%s\n' "$C_G" "$C_0"
@@ -631,10 +816,10 @@ summary() {
     if [ "$DO_XRAY" = 1 ]; then
         printf '  状态       : 已装（OpenRC 服务名 xray）\n'
         printf '  节点清单   : /usr/local/etc/xray/nodes.conf\n'
-        printf '  管理入口   : sh %s/xray-alpine-oneclick.sh\n' "$LOCAL_SCRIPT_DIR"
-        printf '  只看链接   : sh %s/xray-alpine-oneclick.sh list\n' "$LOCAL_SCRIPT_DIR"
+        printf '  管理入口   : sh %s --manage\n' "$SELF_PATH"
+        printf '  原版菜单   : sh %s\n' "$XRAY_SCRIPT"
     else
-        printf '  状态       : 已跳过（--no-xray）\n'
+        printf '  状态       : 未装 / 已跳过\n'
     fi
 
     printf '\n[allwebproxy]\n'
@@ -650,7 +835,7 @@ summary() {
         printf '  状态目录   : %s\n' "$AWP_STATE"
         printf '  日志       : /var/log/allwebproxy.log\n'
     else
-        printf '  状态       : 已跳过（--no-awp）\n'
+        printf '  状态       : 未装 / 已跳过\n'
     fi
 
     _sip=$PUBLIC_IP
@@ -673,14 +858,115 @@ summary() {
     elif [ "$DO_FRP" = 1 ]; then
         printf '  状态       : 跳过（该架构没有 frp 发行包）\n'
     else
-        printf '  状态       : 已跳过（--no-frp）\n'
+        printf '  状态       : 未装 / 已跳过\n'
     fi
 
     printf '\n常用命令：\n'
-    printf '  rc-service xray status        rc-service allwebproxy status     rc-service frps status\n'
-    printf '  rc-service frps restart       /etc/init.d/frps\n'
+    printf '  rc-service xray status     rc-service allwebproxy status     rc-service frps status\n'
     printf '\n如果开了云厂商安全组或本机防火墙，记得放行上面这些端口。\n'
     printf '%s============================================%s\n' "$C_G" "$C_0"
+}
+
+# =====================================================================
+#  动作
+# =====================================================================
+run_action() {
+    case "$1" in
+        all)
+            DO_XRAY=1
+            DO_AWP=1
+            DO_FRP=1
+            ;;
+        xray-awp)
+            DO_XRAY=1
+            DO_AWP=1
+            DO_FRP=0
+            ;;
+        xray)
+            DO_XRAY=1
+            DO_AWP=0
+            DO_FRP=0
+            ;;
+        awp)
+            DO_XRAY=0
+            DO_AWP=1
+            DO_FRP=0
+            ;;
+        frp)
+            DO_XRAY=0
+            DO_AWP=0
+            DO_FRP=1
+            ;;
+        manage)
+            prepare_env
+            xray_manage
+            return 0
+            ;;
+        *)
+            die "未知动作: $1"
+            ;;
+    esac
+    prepare_env
+    detect_arch
+    if [ "$DO_XRAY" = 1 ]; then
+        xray_install
+    fi
+    if [ "$DO_AWP" = 1 ]; then
+        install_awp
+    fi
+    if [ "$DO_FRP" = 1 ]; then
+        install_frp
+    fi
+    summary
+}
+
+main_menu() {
+    while : ; do
+        printf '\n'
+        printf '%s+------------------------------------------------------+%s\n' "$C_C" "$C_0"
+        printf '  oneclick-all.sh v1.1   Alpine 一键装\n'
+        printf '%s+------------------------------------------------------+%s\n' "$C_C" "$C_0"
+        printf '  1) 全装：Xray + allwebproxy + frps\n'
+        printf '  2) 整合装：Xray + allwebproxy（不装 frp）\n'
+        printf '  3) 只装 Xray（默认 1 个 Trojan 节点）\n'
+        printf '  4) 只装 allwebproxy\n'
+        printf '  5) 只装 frps（会问监听端口）\n'
+        printf '  6) 管理 Xray（节点 / 链接 / mihomo / 状态）\n'
+        printf '  0) 退出\n'
+        _mc=$(ask "选择" "0")
+        case "$_mc" in
+            1)
+                run_action all
+                pause_enter
+                ;;
+            2)
+                run_action xray-awp
+                pause_enter
+                ;;
+            3)
+                run_action xray
+                pause_enter
+                ;;
+            4)
+                run_action awp
+                pause_enter
+                ;;
+            5)
+                run_action frp
+                pause_enter
+                ;;
+            6)
+                xray_manage
+                ;;
+            0|"")
+                printf '再见\n'
+                return 0
+                ;;
+            *)
+                warn "无效选择：$_mc"
+                ;;
+        esac
+    done
 }
 
 # ---------- 主流程 ----------
@@ -689,26 +975,27 @@ mkdir -p "$TMP"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT INT TERM HUP
 
-section "oneclick-all.sh v1.0 —— Xray + allwebproxy + frps"
-install_deps
-detect_arch
-
-if [ "$DO_XRAY" = 1 ]; then
-    install_xray
-else
-    warn "跳过 Xray（--no-xray）"
+SELF_PATH="oneclick-all.sh"
+if [ -f "$0" ]; then
+    _self_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+    if [ -n "$_self_dir" ]; then
+        SELF_PATH="$_self_dir/$(basename "$0")"
+    fi
 fi
 
-if [ "$DO_AWP" = 1 ]; then
-    install_awp
-else
-    warn "跳过 allwebproxy（--no-awp）"
-fi
-
-if [ "$DO_FRP" = 1 ]; then
-    install_frp
-else
-    warn "跳过 frps（--no-frp）"
-fi
-
-summary
+case "$ACTION" in
+    "")
+        if [ -t 0 ]; then
+            main_menu
+        else
+            warn "没有可交互终端，按「全装」处理（可用 --xray / --awp / --frp 等参数精确指定）"
+            run_action all
+        fi
+        ;;
+    menu)
+        main_menu
+        ;;
+    *)
+        run_action "$ACTION"
+        ;;
+esac
